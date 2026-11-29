@@ -188,9 +188,10 @@ mod kept {
             self.memo.len()
         }
 
-        /// Drops `id`'s kept answer and records it for the next revision's delta, under the lock.
-        pub(super) fn evict(&self, id: &ComponentId) {
-            self.publish().evict(id);
+        /// Drops `id`'s kept answer `expected` and records it for the next revision's delta, under the lock. False,
+        /// and nothing dropped, when the answer kept for `id` is no longer `expected`: another caller replaced it.
+        pub(super) fn evict(&self, id: &ComponentId, expected: &Arc<Resolved>) -> bool {
+            self.publish().evict(id, expected)
         }
 
         #[cfg(test)]
@@ -200,16 +201,23 @@ mod kept {
     }
 
     impl Publication<'_> {
-        /// Drops `id`'s kept answer and records it for the next revision's delta: the one way an answer leaves.
-        pub(super) fn evict(&mut self, id: &ComponentId) {
-            self.kept.memo.remove(id);
-            self.kept.provisional.remove(id);
-            self.readers.remove(id);
+        /// Drops `id`'s kept answer if it is still `expected`, the one its caller validated, and records it for the
+        /// next revision's delta: the one way an answer leaves. An answer kept since by another caller stays.
+        pub(super) fn evict(&mut self, id: &ComponentId, expected: &Arc<Resolved>) -> bool {
+            let clean = self.kept.memo.remove_if(id, |_, kept| Arc::ptr_eq(kept, expected)).is_some();
+            let provisional = self.kept.provisional.remove_if(id, |_, (kept, _)| Arc::ptr_eq(kept, expected)).is_some();
+            if !(clean || provisional) {
+                return false;
+            }
+            if clean {
+                self.readers.remove(id);
+            }
             #[cfg(test)]
             if let Some(step) = self.kept.mid_evict.lock().ok().and_then(|mut step| step.take()) {
                 step();
             }
             self.kept.dropped.insert(id.clone(), ());
+            true
         }
 
         /// Evicts every clean answer that read React's augmentations, and every provisional one too when
@@ -979,25 +987,35 @@ impl Revision {
         index: usize,
     ) -> Option<(Arc<Resolved>, Arc<Engine>)> {
         let lazy = self.lazy.as_ref()?;
-        let hit = lazy.hit(id);
-        #[cfg(test)]
-        if let Some(step) = lazy.before_validate.lock().ok().and_then(|mut step| step.take()) {
-            step(self);
-        }
-        if let Some(clean) = hit.clean {
-            if clean.holds_under(hit.engine.shared) {
-                return Some((clean, hit.engine));
+        // An answer that no longer holds is evicted only if it is still the one kept: when another caller replaced it
+        // since the snapshot, the hit is taken again and may serve that caller's answer.
+        loop {
+            let hit = lazy.hit(id);
+            #[cfg(test)]
+            if let Some(step) = lazy.before_validate.lock().ok().and_then(|mut step| step.take()) {
+                step(self);
             }
-            lazy.kept.evict(id);
-        }
-        // A provisional answer holds while none of the unread walks it reached is due: no retry has passed, no edit
-        // arrived, and no later load followed one of them again or read one of their files.
-        if let Some((resolved, held)) = hit.provisional {
-            let layer = hit.engine.layer.as_ref();
-            if resolved.holds_under(hit.engine.shared) && layer.is_some_and(|layer| held.holds(layer, lazy.moment())) {
-                return Some((resolved, hit.engine));
+            if let Some(clean) = hit.clean {
+                if clean.holds_under(hit.engine.shared) {
+                    return Some((clean, hit.engine));
+                }
+                if !lazy.kept.evict(id, &clean) {
+                    continue;
+                }
             }
-            lazy.kept.evict(id);
+            // A provisional answer holds while none of the unread walks it reached is due: no retry has passed, no edit
+            // arrived, and no later load followed one of them again or read one of their files.
+            if let Some((resolved, held)) = hit.provisional {
+                let layer = hit.engine.layer.as_ref();
+                let now = lazy.moment();
+                if resolved.holds_under(hit.engine.shared) && layer.is_some_and(|layer| held.holds(layer, now)) {
+                    return Some((resolved, hit.engine));
+                }
+                if !lazy.kept.evict(id, &resolved) {
+                    continue;
+                }
+            }
+            break;
         }
         let mapping = self.global.component_mappings.get(index)?;
         // The component's own file almost always reaches its own names; loading them first saves a resolution.
@@ -1172,7 +1190,8 @@ impl Revision {
         // that stays unreadable) is no growth either: it brings the background load of every name no nearer.
         // A clean answer that read React's augmentations was read with no walk unread; once one is, any of those
         // walks may load a file that declares into React, so the answer holds only by them, provisionally.
-        if !extended.unread_walks().is_empty() {
+        // Unread means reached from this revision's live demands: a walk no project file demands any more is no reason.
+        if !lazy.shared_unread(&extended).unread.is_empty() {
             published.evict_readers(false);
         }
         if extended.resolves_like(layer) {
@@ -1197,7 +1216,7 @@ impl Revision {
         // read a file whose walk reached an unread one (the old layer's ledger): a project file whose demands did, or a
         // package file whose declarations did, since what lay past the file that could not be read is missing from it.
         // Each file a carried memo read is asked about, not every file of the project: a growth costs what it carries.
-        let unread = layer.unread_walks();
+        let unread = layer.chain_unread_walks();
         let kept = |file: &str| {
             #[cfg(test)]
             lazy.carry_checks.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2306,6 +2325,110 @@ mod read_retry_tests {
         let answer = revision.lazy_component(&options, "Box").unwrap();
         assert!(revision.lazy.as_ref().unwrap().before_validate.lock().unwrap().is_none(), "the hook ran");
         assert!(answer == before || answer == after, "{:?} with {:?}", props(&answer), answer.diagnostics);
+    }
+
+    /// Two callers snapshot the same expired provisional answer: `Box`'s, past `bad.d.ts`, which reads by the time its
+    /// retry is due. Between B's snapshot and its eviction, A evicts it, follows the walk again and keeps a clean
+    /// answer. B's eviction expects the answer it validated, so it leaves A's in place, and B serves A's answer: only A
+    /// resolves the component.
+    #[test]
+    fn an_eviction_leaves_the_answer_another_caller_kept_since() {
+        let (_tmp, root) = react_fixture(&[
+            (
+                "node_modules/aug-kit/package.json",
+                r#"{ "name": "aug-kit", "version": "1.0.0", "types": "index.d.ts" }"#,
+            ),
+            ("node_modules/aug-kit/index.d.ts", "export * from './bad';\nexport * from './aug';\n"),
+            (
+                "node_modules/aug-kit/aug.d.ts",
+                "declare module 'react' { interface AriaAttributes { 'aria-tw'?: string } }\nexport {};\n",
+            ),
+            ("src/setup.ts", "import * as Aug from 'aug-kit';\nexport const aug = Aug;\n"),
+            BOX,
+        ]);
+        let bad = root.join("node_modules/aug-kit/bad.d.ts");
+        std::fs::write(&bad, [0xff; 8]).unwrap();
+        let options =
+            PipelineOptions { html_attributes: crate::pipeline::HtmlAttributeMode::Full, ..options(&root, false) };
+        let revision = Revision::cold_lazy(&options, 0);
+        let start = Instant::now();
+        set_clock(&revision, start);
+        drop(revision.lazy_component(&options, "Box").unwrap());
+        std::fs::write(&bad, "export {};\n").unwrap();
+        set_clock(&revision, start + DEGRADED_RETRY);
+        let a: Arc<Mutex<Option<(ComponentAnswer, usize)>>> = Arc::default();
+        let (a_slot, a_options) = (a.clone(), options.clone());
+        *revision.lazy.as_ref().unwrap().before_validate.lock().unwrap() =
+            Some(Box::new(move |revision: &Revision| {
+                let resolutions = || revision.lazy.as_ref().unwrap().resolutions.load(Relaxed);
+                let before = resolutions();
+                let answer = revision.lazy_component(&a_options, "Box").unwrap();
+                *a_slot.lock().unwrap() = Some((answer, resolutions() - before));
+            }));
+        let lazy = revision.lazy.as_ref().unwrap();
+        let resolutions = lazy.resolutions.load(Relaxed);
+        let b = revision.lazy_component(&options, "Box").unwrap();
+        let (a, by_a) = a.lock().unwrap().take().expect("A ran between B's snapshot and its eviction");
+        assert_eq!(lazy.resolutions.load(Relaxed) - resolutions, by_a, "B resolved nothing itself");
+        assert!(b == a, "B serves A's answer");
+        assert_eq!(lazy.kept.clean_count(), 1, "A's clean answer is kept");
+    }
+
+    /// Unread means reached from the revision's live demands: once `setup.ts` drops `aug-kit`, whose search could not
+    /// read `bad.d.ts`, `Box` is kept clean, and five healthy growths after it (`P0` to `P4`, each loading a package of
+    /// its own) leave it kept: each later request for `Box` is a hit, not a resolution.
+    #[test]
+    fn a_growth_keeps_a_reader_no_live_demand_leads_to_an_unread_walk() {
+        let mut files: Vec<(String, String)> = vec![
+            (
+                "node_modules/aug-kit/package.json".into(),
+                r#"{ "name": "aug-kit", "version": "1.0.0", "types": "index.d.ts" }"#.into(),
+            ),
+            ("node_modules/aug-kit/index.d.ts".into(), "export * from './bad';\nexport * from './aug';\n".into()),
+            (
+                "node_modules/aug-kit/aug.d.ts".into(),
+                "declare module 'react' { interface AriaAttributes { 'aria-tw'?: string } }\nexport {};\n".into(),
+            ),
+            ("src/setup.ts".into(), "import * as Aug from 'aug-kit';\nexport const aug = Aug;\n".into()),
+            (BOX.0.into(), BOX.1.into()),
+        ];
+        for n in 0..5 {
+            files.push((
+                format!("node_modules/ok{n}/package.json"),
+                format!(r#"{{ "name": "ok{n}", "version": "1.0.0", "types": "index.d.ts" }}"#),
+            ));
+            files.push((format!("node_modules/ok{n}/index.d.ts"), format!("export interface O{n} {{ o: string }}\n")));
+            files.push((
+                format!("src/p{n}/P{n}.tsx"),
+                format!("import type {{ O{n} }} from 'ok{n}';\nexport function P{n}(props: O{n}) {{ return null; }}\n"),
+            ));
+        }
+        let files: Vec<(&str, &str)> = files.iter().map(|(path, body)| (path.as_str(), body.as_str())).collect();
+        let (_tmp, root) = react_fixture(&files);
+        std::fs::write(root.join("node_modules/aug-kit/bad.d.ts"), [0xff; 8]).unwrap();
+        let options =
+            PipelineOptions { html_attributes: crate::pipeline::HtmlAttributeMode::Full, ..options(&root, false) };
+        let revision = Revision::cold_lazy(&options, 0);
+        let start = Instant::now();
+        set_clock(&revision, start);
+        drop(revision.lazy_component(&options, "Box").unwrap());
+        let setup = root.join("src/setup.ts");
+        std::fs::write(&setup, "export const aug = 1;\n").unwrap();
+        let next = revision.next_lazy(&options, &setup).unwrap().0;
+        set_clock(&next, start);
+        drop(next.lazy_component(&options, "Box").unwrap());
+        let lazy = next.lazy.as_ref().unwrap();
+        assert_eq!(lazy.kept.clean_count(), 1, "Box is kept clean");
+        let mut resolved_again = Vec::new();
+        for n in 0..5 {
+            let loads = lazy.loads.load(Relaxed);
+            drop(next.lazy_component(&options, &format!("P{n}")).unwrap());
+            assert!(lazy.loads.load(Relaxed) > loads, "P{n} grew the layer");
+            let resolutions = lazy.resolutions.load(Relaxed);
+            drop(next.lazy_component(&options, "Box").unwrap());
+            resolved_again.push(lazy.resolutions.load(Relaxed) - resolutions);
+        }
+        assert_eq!(resolved_again, [0; 5], "each request for Box after a growth is a hit");
     }
 
     /// Retries follow the current revision's live demands: `setup.ts`, the only importer of `aug-kit`, whose search

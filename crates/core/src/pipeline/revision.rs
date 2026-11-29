@@ -686,7 +686,7 @@ impl Revision {
         // A layer this edit extended followed again the walks that could not read a file: an answer read through one
         // may differ though the edit did not touch it, so it is resolved again (the old layer's ledger names them).
         let unread = match (&self.dependencies, &dependencies) {
-            (Some(old), Some(new)) if !Arc::ptr_eq(old, new) => old.unread_walks(),
+            (Some(old), Some(new)) if !Arc::ptr_eq(old, new) => old.chain_unread_walks(),
             _ => Arc::default(),
         };
         let (stale, kept): (Vec<_>, Vec<_>) = ids.into_iter().partition(|(id, _)| match self.resolved.get(id) {

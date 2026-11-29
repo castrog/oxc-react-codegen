@@ -507,7 +507,7 @@ impl DependencyLayer {
     /// A layer whose marks are all as before (a growth that met no unread walk, or a retry that failed on the same files
     /// and changed no walk) shares the reach of the layer below instead of traversing the chain's marks again, and its
     /// failures too unless one of its reads changed a file's status.
-    pub(crate) fn unread_walks(&self) -> Arc<UnreadWalks> {
+    pub(super) fn unread_walks(&self) -> Arc<UnreadWalks> {
         self.unread_walks
             .get_or_init(|| match &self.parent {
                 Some(parent) if self.ledger.marks.is_empty() || self.ledger.marks_as_before => {
@@ -551,6 +551,13 @@ impl DependencyLayer {
     #[cfg(test)]
     pub(crate) fn unread_walk_builds(&self) -> usize {
         self.chain().map(|layer| layer.unread_walk_builds.load(Ordering::Relaxed)).sum()
+    }
+
+    /// Every walk the chain left unread, whether or not this revision's live demands still reach it. Only for decisions
+    /// that are conservative in an extra walk: memos a growth carries and answers an eager edit resolves again, where
+    /// one too many costs a resolution. Whether anything is unread for a revision is asked from its live demands.
+    pub(crate) fn chain_unread_walks(&self) -> Arc<UnreadWalks> {
+        self.unread_walks()
     }
 
     /// [`Self::unread_walks`], and how many nodes its traversal visited: one reverse traversal from the unread walks
