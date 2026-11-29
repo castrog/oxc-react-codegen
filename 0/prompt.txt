@@ -5880,3 +5880,7 @@ The open trails still have findings
 ---
 
 Please fix the findings promptly, you're taking too long
+
+---
+
+Be throurhough. Take a step back and reason about it, don't over-engineer it but find elegant solutions before coding it
