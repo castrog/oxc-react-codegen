@@ -300,6 +300,60 @@ fn the_nodes_that_reach_an_unread_walk_are_found_in_one_traversal() {
     assert!(visits <= marks, "{visits} visits for {marks} marks");
 }
 
+/// A retry that fails on the same files and changes no walk shares the reach of the layer below: 200 packages each
+/// leave a walk unread past their own `base.d.ts`, then each is retried alone once due and fails as before. The retries
+/// traverse the chain's marks only when a flatten starts a new chain, not once each, and every layer's unread walks
+/// equal a derivation from scratch (checked where the reach is shared, and here for the last layer).
+#[test]
+fn a_retry_that_changes_no_walk_shares_the_reach_below() {
+    let mut files: Vec<(String, String)> = Vec::new();
+    for n in 0..200 {
+        let package = format!("node_modules/pkg{n}");
+        let manifest = format!(r#"{{ "name": "pkg{n}", "version": "1.0.0", "types": "index.d.ts" }}"#);
+        files.push((format!("{package}/package.json"), manifest));
+        let index =
+            format!("import type {{ Base }} from './base';\nexport interface T{n} extends Base {{ t: string }}\n");
+        files.push((format!("{package}/index.d.ts"), index));
+    }
+    let files: Vec<(&str, &str)> = files.iter().map(|(path, body)| (path.as_str(), body.as_str())).collect();
+    let (_tmp, root) = project(&files);
+    for n in 0..200 {
+        std::fs::write(root.join(format!("node_modules/pkg{n}/base.d.ts")), UNREADABLE).unwrap();
+    }
+    let demand = |n: usize| Demand {
+        from: root.join("src/Card.tsx"),
+        specifier: format!("pkg{n}").into(),
+        name: format!("T{n}").into(),
+    };
+    let options = options(&root);
+    let start = std::time::Instant::now();
+    let now = Moment { at: start, edits: Edits::default() };
+    let mut layer =
+        Arc::new(load_at(vec![demand(0)], &options, None, Retry::Due(now), Stamp { moment: now, load: Load(1) }));
+    drop(layer.unread_walks());
+    for n in 1..200 {
+        let stamp = Stamp { moment: now, load: Load(n as u64 + 1) };
+        layer = Arc::new(load_at(vec![demand(n)], &options, Some(&layer), Retry::Due(now), stamp));
+        drop(layer.unread_walks());
+    }
+    let later = Moment { at: start + DEGRADED_RETRY * 2, edits: Edits::default() };
+    let (mut builds, mut retried) = (0, 0);
+    for n in 0..200 {
+        let stamp = Stamp { moment: later, load: Load(n as u64 + 201) };
+        // What a session's growth asks for: the unread walks the component's demand reaches.
+        let walks = layer.unread(&[demand(n)]);
+        assert!(!walks.is_empty(), "pkg{n}'s walk is unread");
+        layer = Arc::new(load_at(walks, &options, Some(&layer), Retry::Due(later), stamp));
+        drop(layer.unread_walks());
+        builds += layer.unread_walk_builds.load(std::sync::atomic::Ordering::Relaxed);
+        retried += usize::from(layer.fresh_reads().iter().any(|(_, failed)| *failed));
+    }
+    assert_eq!(retried, 200, "each walk was followed again and failed again");
+    assert!(builds <= 200 / MAX_CHAIN_DEPTH + 1, "{builds} traversals of the chain's marks for 200 retries");
+    assert!(*layer.unread_walks() == layer.unread_walks_counted().0, "as a derivation from scratch gives");
+    assert_eq!(layer.unread_walks().failed.len(), 200);
+}
+
 /// One file could not be read in the first load; each of twelve growths after it loads an unrelated name and leaves
 /// the ledger as it was. Asked of every layer, twice, the unread walks are built once in all: each later layer's are
 /// its parent's.

@@ -175,9 +175,19 @@ impl Mark {
 }
 
 /// The walks of a chain that are unread, and what reached them: what was read through these may lack what the files
-/// they could not read hold ([`DependencyLayer::unread_walks`]).
-#[derive(Default)]
+/// they could not read hold ([`DependencyLayer::unread_walks`]). What reaches them is derived from the marks alone and
+/// the read status from the reads alone, so a layer whose load left every mark as it was shares the reach of the layer
+/// below, and one whose reads changed no status shares its failures too.
+#[derive(Default, Debug, PartialEq)]
 pub(crate) struct UnreadWalks {
+    reach: Arc<Reach>,
+    /// The files whose latest read failed.
+    failed: Arc<FxHashSet<PathKey>>,
+}
+
+/// The nodes of a chain whose latest mark reaches an unread walk ([`UnreadWalks`]).
+#[derive(Default, Debug, PartialEq)]
+struct Reach {
     demands: FxHashSet<DemandKey>,
     /// Every node of the chain whose latest follow reached an unread walk: what a load over this layer asks of each
     /// earlier node it meets.
@@ -186,27 +196,25 @@ pub(crate) struct UnreadWalks {
     dirs: FxHashSet<Box<str>>,
     /// The files of the declarations whose references reach an unread walk.
     files: FxHashSet<PathKey>,
-    /// The files whose latest read failed.
-    failed: FxHashSet<PathKey>,
 }
 
 impl UnreadWalks {
     pub(crate) fn is_empty(&self) -> bool {
-        self.demands.is_empty() && self.files.is_empty() && self.failed.is_empty()
+        self.reach.demands.is_empty() && self.reach.files.is_empty() && self.failed.is_empty()
     }
 
     /// Whether one of `demands` (a project file's) reached an unread walk: what was read through it may lack what that
     /// walk would have given.
     pub(crate) fn reached_by(&self, demands: &[Demand]) -> bool {
         demands.iter().any(|demand| {
-            self.dirs.contains(demand.from.parent().map_or("", Utf8Path::as_str))
-                && self.demands.contains(&demand.key())
+            self.reach.dirs.contains(demand.from.parent().map_or("", Utf8Path::as_str))
+                && self.reach.demands.contains(&demand.key())
         })
     }
 
     /// Whether a declaration in the package file `file` reached an unread walk.
     pub(crate) fn declared_in(&self, file: &str) -> bool {
-        self.files.contains(file)
+        self.reach.files.contains(file)
     }
 
     /// Whether what was read in `file` may change once a walk that could not read a file is followed again: a
@@ -215,9 +223,9 @@ impl UnreadWalks {
     /// resolver recorded the barrel, never the target, so only the demand ties the answer to the walk. A demand is
     /// keyed by directory, so every file of that directory counts.
     pub(crate) fn touches(&self, file: &str) -> bool {
-        self.files.contains(file)
+        self.reach.files.contains(file)
             || self.failed.contains(file)
-            || self.dirs.contains(Utf8Path::new(file).parent().map_or("", Utf8Path::as_str))
+            || self.reach.dirs.contains(Utf8Path::new(file).parent().map_or("", Utf8Path::as_str))
     }
 }
 
@@ -274,6 +282,9 @@ pub(super) struct ReadLedger {
     /// Whether this layer's load followed again a walk the chain had followed and left a node it followed marked
     /// otherwise than before: what the live demands reach may have changed.
     followed_again: bool,
+    /// Whether every mark this layer's load left is the one the chain below held for its node: then what reaches an
+    /// unread walk is what reached one below, and only the read status can differ.
+    marks_as_before: bool,
     /// How many reverse traversals of earlier marks `finish` made (one for a flatten, none over a parent), for tests.
     #[cfg(test)]
     traversals: usize,
@@ -492,10 +503,24 @@ impl DependencyLayer {
     /// Every node of the chain whose latest follow reached a walk that is unread, its own or one below it. Built once
     /// per layer, and not at all for a layer whose load changed no entry of the ledger (a growth that met no unread
     /// walk): that layer's are its parent's.
+    ///
+    /// A layer whose marks are all as before (a growth that met no unread walk, or a retry that failed on the same files
+    /// and changed no walk) shares the reach of the layer below instead of traversing the chain's marks again, and its
+    /// failures too unless one of its reads changed a file's status.
     pub(crate) fn unread_walks(&self) -> Arc<UnreadWalks> {
         self.unread_walks
             .get_or_init(|| match &self.parent {
-                Some(parent) if self.ledger.reads.is_empty() && self.ledger.marks.is_empty() => parent.unread_walks(),
+                Some(parent) if self.ledger.marks.is_empty() || self.ledger.marks_as_before => {
+                    let below = parent.unread_walks();
+                    let failed = self.failed_over(&below.failed);
+                    if Arc::ptr_eq(&failed, &below.failed) {
+                        return below;
+                    }
+                    let walks = Arc::new(UnreadWalks { reach: below.reach.clone(), failed });
+                    #[cfg(test)]
+                    assert_eq!(*walks, self.unread_walks_counted().0, "the shared reach is the one the marks give");
+                    walks
+                }
                 Some(_) | None => {
                     #[cfg(test)]
                     self.unread_walk_builds.fetch_add(1, Ordering::Relaxed);
@@ -503,6 +528,23 @@ impl DependencyLayer {
                 }
             })
             .clone()
+    }
+
+    /// `below`'s failures with this layer's reads over them: a read since shadows a failure. `below` itself when no
+    /// read changed a file's status.
+    fn failed_over(&self, below: &Arc<FxHashSet<PathKey>>) -> Arc<FxHashSet<PathKey>> {
+        let changes = |(path, read): (&PathKey, &Read)| matches!(read, Read::Failed(_)) != below.contains(path);
+        if !self.ledger.reads.iter().any(changes) {
+            return below.clone();
+        }
+        let mut failed = FxHashSet::clone(below);
+        for (path, read) in &self.ledger.reads {
+            match read {
+                Read::Failed(_) => drop(failed.insert(path.clone())),
+                Read::Done => drop(failed.remove(path)),
+            }
+        }
+        Arc::new(failed)
     }
 
     /// How many times [`Self::unread_walks`] was built across the chain, for tests.
@@ -514,19 +556,13 @@ impl DependencyLayer {
     /// [`Self::unread_walks`], and how many nodes its traversal visited: one reverse traversal from the unread walks
     /// over the latest marks, each node once, so a chain of N declarations ending at one unread file costs N.
     pub(crate) fn unread_walks_counted(&self) -> (UnreadWalks, usize) {
-        let mut walks = UnreadWalks::default();
-        // The parent's current failures, with this layer's own reads over them: a read since shadows a failure.
-        if let Some(parent) = &self.parent {
-            walks.failed.clone_from(&parent.unread_walks().failed);
-        }
-        for (path, read) in &self.ledger.reads {
-            match read {
-                Read::Failed(_) => drop(walks.failed.insert(path.clone())),
-                Read::Done => drop(walks.failed.remove(path)),
-            }
-        }
+        let failed = match &self.parent {
+            Some(parent) => self.failed_over(&parent.unread_walks().failed),
+            None => self.failed_over(&Arc::default()),
+        };
+        let mut reach = Reach::default();
         if !self.has_marks() {
-            return (walks, 0);
+            return (UnreadWalks { reach: Arc::new(reach), failed }, 0);
         }
         let mut latest: FxHashMap<&Node, &Mark> = FxHashMap::default();
         for layer in self.chain() {
@@ -555,16 +591,16 @@ impl DependencyLayer {
             }
         }
         for node in marked {
-            walks.nodes.insert(node.clone());
+            reach.nodes.insert(node.clone());
             match node {
                 Node::Demand(key) => {
-                    walks.dirs.insert(key.0.clone());
-                    walks.demands.insert(key.clone())
+                    reach.dirs.insert(key.0.clone());
+                    reach.demands.insert(key.clone())
                 }
-                Node::Claim((file, _)) => walks.files.insert(file.clone()),
+                Node::Claim((file, _)) => reach.files.insert(file.clone()),
             };
         }
-        (walks, visits)
+        (UnreadWalks { reach: Arc::new(reach), failed }, visits)
     }
 
     /// Every demand of the chain whose own walk is unread and that a load under `retry` follows again, sorted, for
@@ -603,7 +639,7 @@ impl DependencyLayer {
     pub(crate) fn unread_from<'r>(&self, roots: impl IntoIterator<Item = &'r Demand>) -> Vec<Demand> {
         // Marks outlive the walks they record: once every walk recovered, the chain still holds clean ones. Whether a
         // walk is unread now is the layer's cached answer, so a recovered chain does not visit the roots.
-        if !self.has_marks() || self.unread_walks().demands.is_empty() {
+        if !self.has_marks() || self.unread_walks().reach.demands.is_empty() {
             return Vec::new();
         }
         unread_below(roots.into_iter().map(|demand| Node::Demand(demand.key())), |node| self.mark(node))
@@ -755,7 +791,7 @@ impl<'a> LedgerBuilder<'a> {
                 nodes_reaching_unread(inherited.marks.iter())
             });
             let reaches_earlier = |node: &Node| match (&below, &flattened) {
-                (Some(walks), _) => walks.nodes.contains(node),
+                (Some(walks), _) => walks.reach.nodes.contains(node),
                 (None, Some(reaching)) => reaching.contains(node),
                 (None, None) => false,
             };
@@ -792,17 +828,18 @@ impl<'a> LedgerBuilder<'a> {
         }
         // A retry that left every node it marked marked as before (its walks unread past the same files, reaching the
         // same nodes) changed nothing the live demands reach: what was derived from the layer below still holds.
-        let followed_again = !retried.is_empty()
-            && marks.iter().any(|(node, mark)| {
-                let earlier = inherited.marks.get(node).or_else(|| parent.and_then(|parent| parent.mark(node)));
-                !earlier.is_some_and(|earlier| earlier.same_as(mark))
-            });
+        let marks_as_before = marks.iter().all(|(node, mark)| {
+            let earlier = inherited.marks.get(node).or_else(|| parent.and_then(|parent| parent.mark(node)));
+            earlier.is_some_and(|earlier| earlier.same_as(mark))
+        });
+        let followed_again = !retried.is_empty() && !marks_as_before;
         if parent.is_some() {
             return ReadLedger {
                 reads,
                 marks,
                 fresh,
                 followed_again,
+                marks_as_before,
                 #[cfg(test)]
                 traversals: traversals.get(),
             };
@@ -813,6 +850,7 @@ impl<'a> LedgerBuilder<'a> {
             marks,
             fresh: Vec::new(),
             followed_again: false,
+            marks_as_before: false,
             #[cfg(test)]
             traversals: 0,
         });
