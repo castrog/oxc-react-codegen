@@ -292,14 +292,15 @@ fn readd(state: &mut State, rng: &mut Lcg) -> (File, Kind, String) {
 
 /// Applies one random edit to the state and the files, and returns the file it touched and a name for the edit.
 fn edit(state: &mut State, root: &Utf8Path, rng: &mut Lcg) -> (File, String) {
-    let Edit { file, label, .. } = next_edit(state, rng);
+    let Edit { file, kind, label } = next_edit(state, rng);
     let path = root.join(file.name());
-    if state.exists[index(file)] {
-        std::fs::write(&path, state.render(file)).unwrap();
-    } else {
-        // A file already gone (a change to a deleted file's model state) stays gone.
-        drop(std::fs::remove_file(&path));
+    // `next_edit` deletes only a file the model has, so a failed removal is real and must not pass as a deletion.
+    if kind == Kind::Delete {
+        std::fs::remove_file(&path).unwrap_or_else(|error| panic!("delete {path}: {error}"));
+    } else if state.exists[index(file)] {
+        std::fs::write(&path, state.render(file)).unwrap_or_else(|error| panic!("write {path}: {error}"));
     }
+    // A change to a gone file's model state leaves it gone.
     (file, label)
 }
 
@@ -357,8 +358,7 @@ fn seeds() -> Vec<u64> {
 fn session_equals_cold_after_any_edits() {
     let (mut moved, mut steps, mut membership) = (0, 0, 0);
     for seed in seeds() {
-        let dir = tempfile::Builder::new().prefix("SessionEqualsCold").tempdir().unwrap();
-        let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path()).unwrap()).unwrap();
+        let (_dir, root) = scratch();
         let mut rng = Lcg(seed);
         let mut state = State::new();
         for file in FILES {
@@ -467,6 +467,29 @@ fn edit_generator_is_total_for_any_seed() {
     }
     // The sweep must reach the empty-project corner and the ordinary delete, or it proves nothing about either.
     assert!(deletes > 0 && fallbacks > 0, "{deletes} deletes, {fallbacks} re-adds into an empty project");
+}
+
+fn scratch() -> (tempfile::TempDir, Utf8PathBuf) {
+    let dir = tempfile::Builder::new().prefix("SessionEqualsCold").tempdir().unwrap();
+    let root = Utf8PathBuf::from_path_buf(std::fs::canonicalize(dir.path()).unwrap()).unwrap();
+    (dir, root)
+}
+
+/// A deletion the model records must happen: when `remove_file` fails (here, a non-empty directory stands where the
+/// file is), the edit panics with the path and the error instead of passing with the file still there.
+#[test]
+fn a_delete_that_fails_panics_with_the_path() {
+    let seed = (0..).find(|seed| sweep(*seed, 1)[0].1.kind == Kind::Delete).unwrap();
+    let (_dir, root) = scratch();
+    let path = root.join(sweep(seed, 1)[0].1.file.name());
+    std::fs::create_dir(&path).unwrap();
+    std::fs::write(path.join("kept"), "").unwrap();
+    let (mut state, mut rng) = (State::new(), Lcg(seed));
+    let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| edit(&mut state, &root, &mut rng)))
+        .expect_err("a failed delete must panic");
+    let message = panic.downcast_ref::<String>().expect("a formatted panic message");
+    let error = std::fs::remove_file(&path).expect_err("the directory is still there");
+    assert_eq!(message, &format!("delete {path}: {error}"));
 }
 
 #[test]
