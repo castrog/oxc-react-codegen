@@ -37,10 +37,12 @@ impl<'src> SourceDataCollector<'src> {
                     // The prop is the key; the local name after `:` is only what the body calls it.
                     let name = match (&prop.key, &ap.left) {
                         (PropertyKey::StaticIdentifier(key), _) => key.name.as_str().to_owned(),
-                        (PropertyKey::StringLiteral(key), _) => match key.value.as_str() {
-                            Some(name) => name.to_owned(),
-                            None => continue,
-                        },
+                        (PropertyKey::StaticStringLiteral(key) | PropertyKey::StringLiteral(key), _) => {
+                            match key.value.as_str() {
+                                Some(name) => name.to_owned(),
+                                None => continue,
+                            }
+                        }
                         (_, BindingPattern::BindingIdentifier(id)) => id.name.as_str().to_owned(),
                         _ => continue,
                     };

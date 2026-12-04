@@ -46,7 +46,7 @@ fn literal_member(ty: &TSType<'_>) -> Option<EnumValue> {
 fn static_key<'a>(key: &'a PropertyKey<'_>) -> Option<&'a str> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str()),
-        PropertyKey::StringLiteral(s) => s.value.as_str(),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => s.value.as_str(),
         _ => None,
     }
 }
