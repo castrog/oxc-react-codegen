@@ -142,8 +142,10 @@ fn recipe_variants(argument: &Argument<'_>) -> Option<Vec<CollectedObjectField>>
 fn static_key(key: &PropertyKey<'_>) -> Option<String> {
     match key {
         PropertyKey::StaticIdentifier(id) => Some(id.name.as_str().to_owned()),
-        PropertyKey::StringLiteral(s) => Some(super::js_text::lossy(s.value).into_owned()),
-        PropertyKey::NumericLiteral(n) => Some(n.value.to_string()),
+        PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+            Some(super::js_text::lossy(s.value).into_owned())
+        }
+        PropertyKey::StaticNumericLiteral(n) | PropertyKey::NumericLiteral(n) => Some(n.value.to_string()),
         _ => None,
     }
 }

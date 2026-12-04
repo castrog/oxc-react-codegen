@@ -54,7 +54,9 @@ fn static_fields(object: &ObjectExpression<'_>) -> Option<Vec<CollectedObjectFie
             let ObjectPropertyKind::ObjectProperty(property) = property else { return None };
             let name = match &property.key {
                 PropertyKey::StaticIdentifier(id) => id.name.as_str().to_owned(),
-                PropertyKey::StringLiteral(s) => js_text::lossy(s.value).into_owned(),
+                PropertyKey::StaticStringLiteral(s) | PropertyKey::StringLiteral(s) => {
+                    js_text::lossy(s.value).into_owned()
+                }
                 _ => return None,
             };
             Some(CollectedObjectField {

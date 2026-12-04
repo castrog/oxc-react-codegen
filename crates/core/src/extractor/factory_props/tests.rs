@@ -60,6 +60,28 @@ fn a_chakra_factory_variant_key_is_an_own_prop() {
 }
 
 #[test]
+fn quoted_numeric_and_computed_literal_recipe_keys_are_read() {
+    let output = extract_file(
+        r#"
+declare function styled(tag: string, config: unknown): unknown;
+interface HTMLStyledProps<T extends string> { as?: T }
+export interface CenterProps extends HTMLStyledProps<"div"> {}
+export const Center = styled("div", {
+  variants: {
+    "data-tone": { "very-low": {}, 2: {}, ["very-high"]: {}, [3]: {} },
+    4: { start: {} },
+  },
+});
+"#,
+    );
+    assert_eq!(prop_names(&output, "Center"), ["4", "as", "data-tone"]);
+    assert_eq!(
+        output.components["Center"].props["data-tone"].prop_type.raw_string(),
+        "\"very-low\" | \"2\" | \"very-high\" | \"3\""
+    );
+}
+
+#[test]
 fn a_factory_does_not_invent_ref() {
     let output = extract_file(TAGGED_FACTORY);
     assert!(!output.components["Center"].props.contains_key("ref"));
