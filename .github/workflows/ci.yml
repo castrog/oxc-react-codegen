@@ -301,7 +301,10 @@ jobs:
       - uses: orin-dx/callisto/.github/actions/setup-callisto@8a57c7c00c137a6702925455bdef0db1e53d7ffd # callisto@0.22.0
         with:
           version: callisto@0.22.0
-          verification: require
+      # setup-callisto no longer installs the .prototools toolchain; `callisto` runs pnpm from it.
+      - uses: moonrepo/setup-toolchain@261c62cb5b0f580c7be7c8cd0f023a2e96756095 # v0.6.4
+        with:
+          auto-install: true
       - run: callisto status --check --strict
       - name: Preview the versioned release plan
         shell: bash
